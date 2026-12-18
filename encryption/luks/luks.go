@@ -21,6 +21,7 @@ import (
 	"github.com/siderolabs/go-cmd/pkg/cmd"
 
 	"github.com/siderolabs/go-blockdevice/v2/encryption"
+	"github.com/siderolabs/go-blockdevice/v2/encryption/luks/internal/mapping"
 	"github.com/siderolabs/go-blockdevice/v2/encryption/token"
 )
 
@@ -170,6 +171,20 @@ func (l *LUKS) Open(ctx context.Context, deviceName, mappedName string, key *enc
 
 	_, err = l.runCommand(ctx, args, key.Value, false)
 	if err != nil {
+		return "", err
+	}
+
+	// check the resulting mapping
+	if err = verifyMapping(deviceName, mappedName, header); err != nil {
+		err = fmt.Errorf("LUKS2 mapping %q doesn't match the validated header: %w", mappedName, err)
+
+		closeErr := mapping.Teardown(ctx, mappedName, func(ctx context.Context) error {
+			return l.Close(ctx, mappedName)
+		})
+		if closeErr != nil {
+			return "", fmt.Errorf("%w (closing the mapping failed as well: %w)", err, closeErr)
+		}
+
 		return "", err
 	}
 

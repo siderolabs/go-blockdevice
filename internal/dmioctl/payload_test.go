@@ -339,6 +339,146 @@ func TestParseNameListErrors(t *testing.T) {
 	})
 }
 
+// tableStatusReply builds a reply to TableStatusRequest the way the kernel lays it out: 'next' is
+// the offset of the following record from the start of the data area.
+func tableStatusReply(t *testing.T, targets []dmioctl.Target) []byte {
+	t.Helper()
+
+	var records []byte
+
+	for _, target := range targets {
+		record := make([]byte, (dmioctl.SPEC_SIZE+len(target.Params)+1+7)&^7)
+
+		spec := dmioctl.Spec(record)
+		spec.Put_sector_start(target.SectorStart)
+		spec.Put_length(target.Length)
+		spec.Put_next(uint32(len(records) + len(record)))
+		spec.Put_target_type([]byte(target.Type))
+		copy(record[dmioctl.SPEC_SIZE:], target.Params)
+
+		records = append(records, record...)
+	}
+
+	payload := make([]byte, dmioctl.HEADER_SIZE+len(records))
+	copy(payload[dmioctl.HEADER_SIZE:], records)
+
+	header := dmioctl.Header(payload)
+	header.Put_data_start(dmioctl.HEADER_SIZE)
+	header.Put_data_size(uint32(len(payload)))
+	header.Put_target_count(uint32(len(targets)))
+
+	return payload
+}
+
+func TestParseTargets(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name    string
+		targets []dmioctl.Target
+	}{
+		{
+			name:    "no table",
+			targets: []dmioctl.Target{},
+		},
+		{
+			name: "one target",
+			targets: []dmioctl.Target{
+				{Type: "crypt", Params: "aes-xts-plain64 :64:logon:cryptsetup:abc-d0 0 7:0 32768 1 sector_size:4096", Length: 1024},
+			},
+		},
+		{
+			name: "several targets",
+			targets: []dmioctl.Target{
+				{Type: "linear", Params: "7:0 0", Length: 8},
+				{Type: "zero", Params: "", SectorStart: 8, Length: 3},
+				{Type: "linear", Params: "7:1 2048", SectorStart: 11, Length: 100},
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			parsed, err := dmioctl.ParseTargets(tableStatusReply(t, test.targets))
+			require.NoError(t, err)
+
+			assert.Equal(t, test.targets, parsed)
+		})
+	}
+}
+
+// TestParseTargetsNoTable checks the reply the kernel gives for a device with no table: data_size
+// is left at the offset of the 'data' field of 'struct dm_ioctl', which is before data_start.
+func TestParseTargetsNoTable(t *testing.T) {
+	t.Parallel()
+
+	payload := make([]byte, 16384)
+
+	header := dmioctl.Header(payload)
+	header.Put_data_start(dmioctl.HEADER_SIZE)
+	header.Put_data_size(305)
+
+	parsed, err := dmioctl.ParseTargets(payload)
+	require.NoError(t, err)
+
+	assert.Empty(t, parsed)
+}
+
+func TestParseTargetsErrors(t *testing.T) {
+	t.Parallel()
+
+	twoTargets := []dmioctl.Target{{Type: "linear", Params: "7:0 0", Length: 8}, {Type: "linear", Params: "7:1 0", SectorStart: 8, Length: 8}}
+
+	t.Run("payload too short", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := dmioctl.ParseTargets(make([]byte, 16))
+		assert.ErrorContains(t, err, "payload is too short")
+	})
+
+	t.Run("target count beyond the reply", func(t *testing.T) {
+		t.Parallel()
+
+		payload := tableStatusReply(t, twoTargets)
+		dmioctl.Header(payload).Put_target_count(1000)
+
+		_, err := dmioctl.ParseTargets(payload)
+		assert.ErrorContains(t, err, "doesn't fit")
+	})
+
+	t.Run("unterminated params", func(t *testing.T) {
+		t.Parallel()
+
+		payload := tableStatusReply(t, []dmioctl.Target{{Type: "linear", Params: "7:0 0", Length: 8}})
+		for i := dmioctl.HEADER_SIZE + dmioctl.SPEC_SIZE; i < len(payload); i++ {
+			payload[i] = 'x'
+		}
+
+		_, err := dmioctl.ParseTargets(payload)
+		assert.ErrorContains(t, err, "unterminated parameters")
+	})
+
+	t.Run("next pointing backwards", func(t *testing.T) {
+		t.Parallel()
+
+		payload := tableStatusReply(t, twoTargets)
+		dmioctl.Spec(payload[dmioctl.HEADER_SIZE:]).Put_next(0)
+
+		_, err := dmioctl.ParseTargets(payload)
+		assert.ErrorContains(t, err, "invalid next offset")
+	})
+
+	t.Run("next past the end of the reply", func(t *testing.T) {
+		t.Parallel()
+
+		payload := tableStatusReply(t, twoTargets)
+		dmioctl.Spec(payload[dmioctl.HEADER_SIZE:]).Put_next(1 << 30)
+
+		_, err := dmioctl.ParseTargets(payload)
+		assert.ErrorContains(t, err, "invalid next offset")
+	})
+}
+
 func TestDecodeDev(t *testing.T) {
 	t.Parallel()
 

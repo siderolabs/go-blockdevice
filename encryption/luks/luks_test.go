@@ -8,8 +8,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	randv2 "math/rand/v2"
 	"os"
@@ -29,6 +29,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/siderolabs/go-blockdevice/v2/block"
+	"github.com/siderolabs/go-blockdevice/v2/devicemapper"
 	"github.com/siderolabs/go-blockdevice/v2/encryption"
 	"github.com/siderolabs/go-blockdevice/v2/encryption/luks"
 	"github.com/siderolabs/go-blockdevice/v2/fstrim"
@@ -61,7 +62,7 @@ func TestLUKSEncrypt(t *testing.T) {
 	require.NoError(t, f.Truncate(int64(size)))
 	require.NoError(t, f.Close())
 
-	loDev := losetupAttachHelper(t, rawImage, false)
+	loDev := losetupAttachHelper(t, rawImage)
 
 	t.Cleanup(func() {
 		assert.NoError(t, loDev.Detach())
@@ -230,31 +231,10 @@ func TestLUKSEncrypt(t *testing.T) {
 	_, err = provider.Open(ctx, loDev.Path(), mappedName, key)
 	require.Error(t, err)
 
-	// tamper the on-disk header: corrupt KDF type in both JSON areas
-	func() {
-		f, err1 := os.OpenFile(path, os.O_RDWR, 0)
-		require.NoError(t, err1)
-
-		defer f.Close() //nolint:errcheck
-
-		// read hdr_size from binary header (big-endian uint64 at offset 8)
-		binHdr := make([]byte, 16)
-		_, err = io.ReadFull(f, binHdr)
-		require.NoError(t, err)
-
-		hdrSize := binary.BigEndian.Uint64(binHdr[8:16])
-
-		// tamper both JSON areas: "argon2xx" is the same length as "argon2id"
-		for _, offset := range []int64{4096, int64(hdrSize) + 4096} {
-			buf := make([]byte, 8192)
-			_, err = f.ReadAt(buf, offset)
-			require.NoError(t, err)
-
-			tampered := bytes.ReplaceAll(buf, []byte(`"argon2id"`), []byte(`"argon2xx"`))
-			_, err = f.WriteAt(tampered, offset)
-			require.NoError(t, err)
-		}
-	}()
+	// tamper the on-disk header: corrupt KDF type in both JSON areas (keeping the checksums valid)
+	rewriteHeaderMetadata(t, path, func(metadata string) string {
+		return strings.ReplaceAll(metadata, `"argon2id"`, `"argon2xx"`)
+	})
 
 	_, err = provider.Open(ctx, path, mappedName, key)
 	require.ErrorContains(t, err, "unexpected KDF type")
@@ -278,7 +258,7 @@ func TestLUKSKeyRotation(t *testing.T) {
 	require.NoError(t, f.Truncate(int64(size)))
 	require.NoError(t, f.Close())
 
-	loDev := losetupAttachHelper(t, rawImage, false)
+	loDev := losetupAttachHelper(t, rawImage)
 
 	t.Cleanup(func() {
 		assert.NoError(t, loDev.Detach())
@@ -447,7 +427,7 @@ func setupEncryptedXFS(t *testing.T, opts ...luks.Option) string {
 	require.NoError(t, f.Truncate(int64(size)))
 	require.NoError(t, f.Close())
 
-	loDev := losetupAttachHelper(t, rawImage, false)
+	loDev := losetupAttachHelper(t, rawImage)
 
 	t.Cleanup(func() {
 		assert.NoError(t, loDev.Detach())
@@ -519,11 +499,126 @@ func xfsAGSize(t *testing.T, mountPath string) uint64 {
 	return agBlocks * bsize
 }
 
-func losetupAttachHelper(t *testing.T, rawImage string, readonly bool) losetup.Device {
+// TestLUKSOpenMapping checks the mapping Open sets up and checks, for genuine volumes and for
+// volumes with a damaged copy of the header.
+func TestLUKSOpenMapping(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("can't run the test as non-root")
+	}
+
+	if _, err := os.Stat(devicemapper.ControlPath); err != nil {
+		t.Skip("device-mapper control device is not available")
+	}
+
+	const imageSize = 64 * 1024 * 1024
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	t.Cleanup(cancel)
+
+	rawImage := filepath.Join(t.TempDir(), "image.raw")
+
+	f, err := os.Create(rawImage)
+	require.NoError(t, err)
+
+	require.NoError(t, f.Truncate(imageSize))
+	require.NoError(t, f.Close())
+
+	loDev := losetupAttachHelper(t, rawImage)
+
+	t.Cleanup(func() {
+		assert.NoError(t, loDev.Detach())
+	})
+
+	devPath := loDev.Path()
+	suffix := fmt.Sprintf("%08x", randv2.Uint32())
+	mappedName := "gbd-luks-test-" + suffix
+
+	key := encryption.NewKey(0, []byte("changeme"))
+
+	var provider *luks.LUKS
+
+	// the last cipher is the one the volume is left encrypted with for the rest of the test
+	for _, cipher := range []luks.Cipher{luks.XChaCha12Cipher, luks.XChaCha20Cipher, luks.AESXTSPlain64Cipher} {
+		cipherName, nameErr := cipher.String()
+		require.NoError(t, nameErr)
+
+		provider = luks.New(cipher, luks.WithIterTime(time.Millisecond*100))
+
+		t.Run("genuine "+cipherName, func(t *testing.T) {
+			require.NoError(t, provider.Encrypt(ctx, devPath, key))
+
+			// Open checks the mapping cryptsetup set up, so this passing is the check passing
+			encryptedPath, openErr := provider.Open(ctx, devPath, mappedName, key)
+			require.NoError(t, openErr)
+
+			assertCryptMapping(t, mappedName, cipherName)
+			require.NoError(t, provider.Close(ctx, encryptedPath))
+		})
+	}
+
+	// cryptsetup's default data offset, in sectors
+	const dataOffset = 16 * 1024 * 1024 / devicemapper.SectorSize
+
+	// a single damaged copy of the header is fine: cryptsetup uses the other one, and so does the check
+	t.Run("damaged secondary header copy", func(t *testing.T) {
+		damageHeaderCopy(t, devPath, 1)
+
+		encryptedPath, openErr := provider.Open(ctx, devPath, mappedName, key)
+		require.NoError(t, openErr)
+
+		assertCryptMapping(t, mappedName, luks.AESXTSPlain64CipherString)
+		require.NoError(t, provider.Close(ctx, encryptedPath))
+	})
+
+	t.Run("both header copies damaged", func(t *testing.T) {
+		// cryptsetup luksClose repairs a damaged copy on its own, so damage both again
+		damageHeaderCopy(t, devPath, 0)
+		damageHeaderCopy(t, devPath, 1)
+
+		_, openErr := provider.Open(ctx, devPath, mappedName, key)
+		require.ErrorContains(t, openErr, "both LUKS2 header copies are damaged")
+	})
+
+	// the detached header is the headers and the keyslots area, which needn't reach the data
+	t.Run("data offset beyond the keyslots area", func(t *testing.T) {
+		cmd := exec.CommandContext(ctx, "cryptsetup", "luksFormat", "-q", "--type", "luks2",
+			"--luks2-keyslots-size", "1M", "--offset", strconv.Itoa(dataOffset),
+			"--pbkdf-force-iterations", "4", "--pbkdf-memory", "32", "--key-file=-", devPath)
+		cmd.Stdin = bytes.NewReader(key.Value)
+
+		out, cmdErr := cmd.CombinedOutput()
+		require.NoError(t, cmdErr, "cryptsetup luksFormat failed: %s", out)
+
+		encryptedPath, openErr := provider.Open(ctx, devPath, mappedName, key)
+		require.NoError(t, openErr)
+
+		assertCryptMapping(t, mappedName, luks.AESXTSPlain64CipherString)
+		require.NoError(t, provider.Close(ctx, encryptedPath))
+	})
+}
+
+// assertCryptMapping checks that the mapped device is a single 'crypt' target with the cipher.
+func assertCryptMapping(t *testing.T, mappedName, cipher string) {
+	t.Helper()
+
+	control, err := devicemapper.NewControl()
+	require.NoError(t, err)
+
+	defer control.Close() //nolint:errcheck
+
+	table, err := control.Table(devicemapper.ByName(mappedName))
+	require.NoError(t, err)
+	require.Len(t, table, 1)
+
+	assert.Equal(t, "crypt", table[0].Type)
+	assert.True(t, strings.HasPrefix(table[0].Params, cipher+" "), "unexpected cipher in the mapping")
+}
+
+func losetupAttachHelper(t *testing.T, rawImage string) losetup.Device {
 	t.Helper()
 
 	for range 10 {
-		loDev, err := losetup.Attach(rawImage, 0, readonly)
+		loDev, err := losetup.Attach(rawImage, 0, false)
 		if err != nil {
 			if errors.Is(err, unix.EBUSY) {
 				spraySleep := max(randv2.ExpFloat64(), 2.0)
