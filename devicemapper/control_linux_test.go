@@ -119,8 +119,25 @@ func TestControl(t *testing.T) {
 		assert.Equal(t, []string{filepath.Base(loDev.Path())}, readSysFsDir(t, filepath.Join(sysFsPath, "slaves")))
 	})
 
+	t.Run("table reads back what was loaded", func(t *testing.T) {
+		// by name and by UUID alike
+		for _, lookup := range []devicemapper.DeviceID{devicemapper.ByName(id.Name), devicemapper.ByUUID(id.UUID), id} {
+			table, err := control.Table(lookup)
+			require.NoError(t, err)
+
+			assert.Equal(t, linear(imageSize/devicemapper.SectorSize), table)
+		}
+
+		_, err := control.Table(devicemapper.ByName(id.Name + "-missing"))
+		assert.ErrorIs(t, err, unix.ENXIO)
+	})
+
 	t.Run("reload replaces the table", func(t *testing.T) {
 		require.NoError(t, control.ReloadDevice(devicemapper.ByName(id.Name), linear(imageSize/devicemapper.SectorSize/2)))
+
+		table, err := control.Table(devicemapper.ByName(id.Name))
+		require.NoError(t, err)
+		assert.Equal(t, linear(imageSize/devicemapper.SectorSize/2), table)
 
 		assert.Equal(t, fmt.Sprintf("%d", imageSize/devicemapper.SectorSize/2), readSysFsFile(t, filepath.Join(sysFsPath, "size")))
 		assert.Equal(t, "0", readSysFsFile(t, filepath.Join(sysFsPath, "dm", "suspended")))

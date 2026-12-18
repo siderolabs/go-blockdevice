@@ -186,6 +186,77 @@ func ParseNameList(payload []byte) ([]NameListEntry, error) {
 	return result, nil
 }
 
+// ParseTargets parses the reply to TableStatusRequest.
+//
+// The reply is a chain of 'struct dm_target_spec' records, one per target as the header's
+// target_count says, each followed by the NUL-terminated parameters of the target. Unlike in a
+// table being loaded, 'next' in a reply is the offset of the next record from the start of the
+// data area rather than from the start of the current record.
+func ParseTargets(payload []byte) ([]Target, error) {
+	if len(payload) < HEADER_SIZE {
+		return nil, fmt.Errorf("payload is too short: %d bytes", len(payload))
+	}
+
+	header := Header(payload)
+
+	count := int(header.Get_target_count())
+
+	if count == 0 {
+		// a device with no table gets a reply with no data area at all: the kernel leaves data_size
+		// at the offset of the 'data' field of 'struct dm_ioctl', which is before data_start
+		return []Target{}, nil
+	}
+
+	dataStart, dataSize := int(header.Get_data_start()), int(header.Get_data_size())
+
+	if dataStart < HEADER_SIZE || dataSize > len(payload) || dataStart > dataSize {
+		return nil, fmt.Errorf("invalid reply bounds: data_start %d, data_size %d, payload %d bytes", dataStart, dataSize, len(payload))
+	}
+
+	data := payload[dataStart:dataSize]
+
+	// every record takes at least SPEC_SIZE bytes, which bounds the count by the reply size
+	if count > len(data)/SPEC_SIZE {
+		return nil, fmt.Errorf("target count %d doesn't fit into a reply of %d bytes", count, len(data))
+	}
+
+	result := make([]Target, 0, count)
+
+	for i, offset := 0, 0; i < count; i++ {
+		if offset+SPEC_SIZE > len(data) {
+			return nil, fmt.Errorf("target %d at offset %d is out of bounds", i, offset)
+		}
+
+		spec := Spec(data[offset:])
+
+		params, _, ok := bytes.Cut(data[offset+SPEC_SIZE:], []byte{0})
+		if !ok {
+			return nil, fmt.Errorf("unterminated parameters of target %d at offset %d", i, offset)
+		}
+
+		result = append(result, Target{
+			Type:        CString(spec.Get_target_type()),
+			Params:      string(params),
+			SectorStart: spec.Get_sector_start(),
+			Length:      spec.Get_length(),
+		})
+
+		if i == count-1 {
+			break
+		}
+
+		// the next record has to follow this one: anything else is a malformed reply
+		next := int(spec.Get_next())
+		if next < offset+SPEC_SIZE+len(params)+1 || next > len(data) {
+			return nil, fmt.Errorf("invalid next offset %d of target %d at offset %d", next, i, offset)
+		}
+
+		offset = next
+	}
+
+	return result, nil
+}
+
 // CString returns the NUL-terminated string at the start of the buffer.
 func CString(buf []byte) string {
 	name, _, _ := bytes.Cut(buf, []byte{0})

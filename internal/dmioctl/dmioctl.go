@@ -60,6 +60,7 @@ const (
 	DevRemoveRequest   = requestBase | 4
 	DevSuspendRequest  = requestBase | 6
 	TableLoadRequest   = requestBase | 9
+	TableStatusRequest = requestBase | 12
 )
 
 // Flags of the ioctl header, from <linux/dm-ioctl.h>.
@@ -69,9 +70,15 @@ const (
 	ReadOnlyFlag = 1 << 0
 	// SuspendFlag suspends the device; DevSuspendRequest without it resumes the device.
 	SuspendFlag = 1 << 1
+	// StatusTableFlag makes TableStatusRequest return the table of the device rather than the
+	// status of its targets.
+	StatusTableFlag = 1 << 4
 	// BufferFullFlag is set by the kernel when the reply didn't fit into the payload.
 	BufferFullFlag = 1 << 8
 	// SkipLockfsFlag keeps the kernel from freezing the filesystem on the device while it
 	// suspends it; without it, a suspend of a live device freezes the filesystem first.
 	SkipLockfsFlag = 1 << 10
+	// SecureDataFlag has the kernel wipe its buffers for the command once done with them; it is set
+	// on commands whose reply may carry key material, such as the table of a "crypt" target.
+	SecureDataFlag = 1 << 15
 )

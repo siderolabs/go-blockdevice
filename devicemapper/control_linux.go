@@ -146,6 +146,73 @@ func (c *Control) ListDevices() ([]DeviceInfo, error) {
 	return nil, fmt.Errorf("failed to list device-mapper devices: the reply exceeds %d bytes", maxListBufferSize)
 }
 
+// Table returns the live table of a device-mapper device, as 'dmsetup table' shows it.
+//
+// A device which has no live table yields no targets.
+//
+// The parameters of some targets carry secrets: the table of a "crypt" target holds the volume key,
+// in hex, unless it was loaded from the kernel keyring. The kernel is asked to wipe its copy of the
+// reply, and the buffer the reply is read into is cleared once it has been parsed; the parameters
+// returned are Go strings, though, which can't be wiped: they stay in memory until they are garbage
+// collected. The caller should not log or keep the parameters of such targets.
+func (c *Control) Table(id DeviceID) ([]Target, error) {
+	for size := listBufferSize; size <= maxListBufferSize; size *= 2 {
+		targets, retry, err := c.tableWithBuffer(id, size)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read the table of device-mapper device %s: %w", id, err)
+		}
+
+		if !retry {
+			return targets, nil
+		}
+	}
+
+	return nil, fmt.Errorf("failed to read the table of device-mapper device %s: the reply exceeds %d bytes", id, maxListBufferSize)
+}
+
+func (c *Control) tableWithBuffer(id DeviceID, size int) (targets []Target, retry bool, err error) {
+	lookup := id.lookup()
+
+	payload, err := dmioctl.Payload{
+		Name:    lookup.Name,
+		UUID:    lookup.UUID,
+		Flags:   dmioctl.StatusTableFlag | dmioctl.SecureDataFlag,
+		MinSize: size,
+	}.Build()
+	if err != nil {
+		return nil, false, err
+	}
+
+	defer clear(payload)
+
+	if err = c.ioctl(dmioctl.TableStatusRequest, payload); err != nil {
+		return nil, false, err
+	}
+
+	if dmioctl.Header(payload).Get_flags()&dmioctl.BufferFullFlag != 0 {
+		// the reply didn't fit, so try again with a bigger buffer
+		return nil, true, nil
+	}
+
+	parsed, err := dmioctl.ParseTargets(payload)
+	if err != nil {
+		return nil, false, err
+	}
+
+	targets = make([]Target, 0, len(parsed))
+
+	for _, target := range parsed {
+		targets = append(targets, Target{
+			Type:        target.Type,
+			Params:      target.Params,
+			SectorStart: target.SectorStart,
+			Length:      target.Length,
+		})
+	}
+
+	return targets, false, nil
+}
+
 // loadAndResume loads a table as the inactive table of the device and then resumes the device,
 // which is what makes the kernel swap the new table in.
 func (c *Control) loadAndResume(id DeviceID, targets []Target, opts ...TableOption) error {
