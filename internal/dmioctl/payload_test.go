@@ -407,6 +407,35 @@ func TestParseTargets(t *testing.T) {
 	}
 }
 
+func TestParseTargetsSizedInfoReply(t *testing.T) {
+	t.Parallel()
+
+	// An ioctl uses an oversized request buffer, but returns only data_size bytes.
+	// INFO can contain empty target params (linear) and counted status (multipath).
+	want := []dmioctl.Target{
+		{Type: "linear", Params: "", Length: 8},
+		{Type: "multipath", Params: "2 1 4 0 1 1 E 0 1 0 8:16 A 0", SectorStart: 8, Length: 16},
+	}
+
+	reply := tableStatusReply(t, want)
+	payload, err := (dmioctl.Payload{MinSize: 16 * 1024}).Build()
+	require.NoError(t, err)
+	copy(payload, reply)
+
+	got, err := dmioctl.ParseTargets(payload)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+
+	// Identical target geometry can carry table parameters instead of INFO.
+	table, err := dmioctl.ParseTargets(tableStatusReply(t, []dmioctl.Target{
+		{Type: "linear", Params: "8:16 0", Length: 8},
+	}))
+	require.NoError(t, err)
+	require.Len(t, table, 1)
+	assert.Equal(t, "8:16 0", table[0].Params)
+	assert.Empty(t, got[0].Params)
+}
+
 // TestParseTargetsNoTable checks the reply the kernel gives for a device with no table: data_size
 // is left at the offset of the 'data' field of 'struct dm_ioctl', which is before data_start.
 func TestParseTargetsNoTable(t *testing.T) {
