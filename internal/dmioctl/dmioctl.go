@@ -70,6 +70,8 @@ const (
 	ReadOnlyFlag = 1 << 0
 	// SuspendFlag suspends the device; DevSuspendRequest without it resumes the device.
 	SuspendFlag = 1 << 1
+	// InternalSuspendFlag is set in replies for a kernel-internal suspend.
+	InternalSuspendFlag = 1 << 18
 	// StatusTableFlag makes TableStatusRequest return the table of the device rather than the
 	// status of its targets.
 	StatusTableFlag = 1 << 4
@@ -78,6 +80,8 @@ const (
 	// SkipLockfsFlag keeps the kernel from freezing the filesystem on the device while it
 	// suspends it; without it, a suspend of a live device freezes the filesystem first.
 	SkipLockfsFlag = 1 << 10
+	// NoFlushFlag prevents status generation from flushing uncommitted target changes.
+	NoFlushFlag = 1 << 11
 	// SecureDataFlag has the kernel wipe its buffers for the command once done with them; it is set
 	// on commands whose reply may carry key material, such as the table of a "crypt" target.
 	SecureDataFlag = 1 << 15

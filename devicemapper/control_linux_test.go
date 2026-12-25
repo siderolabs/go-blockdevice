@@ -132,6 +132,26 @@ func TestControl(t *testing.T) {
 		assert.ErrorIs(t, err, unix.ENXIO)
 	})
 
+	t.Run("status reads live target information", func(t *testing.T) {
+		for _, lookup := range []devicemapper.DeviceID{devicemapper.ByName(id.Name), devicemapper.ByUUID(id.UUID), id} {
+			table, err := control.Table(lookup)
+			require.NoError(t, err)
+			require.Len(t, table, 1)
+			assert.Equal(t, fmt.Sprintf("%d:%d 0", major, minor), table[0].Params)
+
+			status, err := control.Status(lookup)
+			require.NoError(t, err)
+			require.Len(t, status.Targets, 1)
+			assert.False(t, status.Suspended())
+			assert.Equal(t, "linear", status.Targets[0].Type)
+			assert.Empty(t, status.Targets[0].Params) // linear INFO is empty; TABLE contains the backing device.
+			assert.EqualValues(t, imageSize/devicemapper.SectorSize, status.Targets[0].Length)
+		}
+
+		_, err := control.Status(devicemapper.ByName(id.Name + "-missing"))
+		assert.ErrorIs(t, err, unix.ENXIO)
+	})
+
 	t.Run("reload replaces the table", func(t *testing.T) {
 		require.NoError(t, control.ReloadDevice(devicemapper.ByName(id.Name), linear(imageSize/devicemapper.SectorSize/2)))
 
@@ -212,6 +232,26 @@ func TestControl(t *testing.T) {
 		err = control.RemoveDevice(devicemapper.ByName(id.Name))
 		assert.ErrorIs(t, err, unix.ENXIO)
 	})
+}
+
+func TestStatusSuspensionFlags(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		flags uint32
+		want  bool
+	}{
+		{"running", 0, false},
+		{"userspace suspend", 1 << 1, true},
+		{"internal suspend", 1 << 18, true},
+		{"both suspends", 1<<1 | 1<<18, true},
+		{"unrelated flags", 1 << 11, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := (devicemapper.Status{Flags: tc.flags}).Suspended(); got != tc.want {
+				t.Errorf("Suspended() = %v, want %v", got, tc.want)
+			}
+		})
+	}
 }
 
 func deviceNames(devices []devicemapper.DeviceInfo) []string {

@@ -25,6 +25,9 @@ import (
 // It is fixed at 512 bytes regardless of the logical block size of the device being mapped.
 const SectorSize = 512
 
+// Bound both the control-device reply and a parsed multipath INFO string.
+const maxListBufferSize = 4 * 1024 * 1024
+
 // Target is a single target of a device-mapper table.
 //
 // A table is a list of targets covering a contiguous range of the mapped device.
@@ -38,6 +41,17 @@ type Target struct {
 	SectorStart uint64
 	// Length of this target, in sectors.
 	Length uint64
+}
+
+// Status is the live target status and device flags returned by the kernel.
+type Status struct {
+	Targets []Target
+	Flags   uint32
+}
+
+// Suspended reports either a userspace or a kernel-internal suspension.
+func (s Status) Suspended() bool {
+	return s.Flags&(dmioctl.SuspendFlag|dmioctl.InternalSuspendFlag) != 0
 }
 
 // TableOption is an option of the table of a device-mapper device.
