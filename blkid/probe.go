@@ -61,62 +61,64 @@ func (i *Info) fillProbeResult(f *os.File, options ProbeOptions) error {
 
 	i.SignatureRanges = append(i.SignatureRanges, res.ExtraSignatures...)
 
-	if err = i.fillNested(f, chain, 0, &i.Parts, &i.SignatureRanges, res.Parts, options); err != nil {
-		return fmt.Errorf("error probing nested: %w", err)
+	if err = i.fillParts(f, chain, res.Parts, options); err != nil {
+		return fmt.Errorf("error probing partitions: %w", err)
 	}
 
 	return nil
 }
 
-func (i *Info) fillNested(f *os.File, chain chain.Chain, offset uint64, out *[]NestedProbeResult, outSignatures *[]SignatureRange, parts []probe.Partition, options ProbeOptions) error {
+// fillParts probes the contents of each partition.
+//
+// Partitions are only reported for the device itself: a partition table found inside a partition
+// is identified by its name, but its entries are not listed.
+func (i *Info) fillParts(f *os.File, chain chain.Chain, parts []probe.Partition, options ProbeOptions) error {
 	if len(parts) == 0 {
 		return nil
 	}
 
-	*out = make([]NestedProbeResult, len(parts))
+	i.Parts = make([]NestedProbeResult, len(parts))
 
 	for idx, part := range parts {
-		(*out)[idx].PartitionIndex = part.Index
-		(*out)[idx].PartitionUUID = part.UUID
-		(*out)[idx].PartitionType = part.TypeUUID
-		(*out)[idx].PartitionLabel = part.Label
+		out := &i.Parts[idx]
 
-		(*out)[idx].PartitionOffset = part.Offset
-		(*out)[idx].PartitionSize = part.Size
+		out.PartitionIndex = part.Index
+		out.PartitionUUID = part.UUID
+		out.PartitionType = part.TypeUUID
+		out.PartitionLabel = part.Label
 
-		res, matched, err := i.probe(f, chain, offset+part.Offset, part.Size, options)
+		out.PartitionOffset = part.Offset
+		out.PartitionSize = part.Size
+
+		res, matched, err := i.probe(f, chain, part.Offset, part.Size, options)
 		if err != nil {
-			return fmt.Errorf("error probing nested: %w", err)
+			return fmt.Errorf("error probing partition %d: %w", part.Index, err)
 		}
 
 		if res == nil {
 			continue
 		}
 
-		(*out)[idx].Name = matched.Prober.Name()
-		(*out)[idx].UUID = res.UUID
-		(*out)[idx].BlockSize = res.BlockSize
-		(*out)[idx].FilesystemBlockSize = res.FilesystemBlockSize
-		(*out)[idx].ProbedSize = res.ProbedSize
-		(*out)[idx].Label = res.Label
+		out.Name = matched.Prober.Name()
+		out.UUID = res.UUID
+		out.BlockSize = res.BlockSize
+		out.FilesystemBlockSize = res.FilesystemBlockSize
+		out.ProbedSize = res.ProbedSize
+		out.Label = res.Label
 
 		if len(matched.Magic.Value) > 0 {
-			*outSignatures = append(*outSignatures, SignatureRange{
-				Offset: offset + part.Offset + uint64(matched.Magic.Offset),
+			i.SignatureRanges = append(i.SignatureRanges, SignatureRange{
+				Offset: part.Offset + uint64(matched.Magic.Offset),
 				Size:   uint64(len(matched.Magic.Value)),
 			})
 		}
 
 		// extra signatures are relative to the partition, convert them to be relative to the device
 		for _, sig := range res.ExtraSignatures {
-			*outSignatures = append(*outSignatures, SignatureRange{
-				Offset: offset + part.Offset + sig.Offset,
+			i.SignatureRanges = append(i.SignatureRanges, SignatureRange{
+				Offset: part.Offset + sig.Offset,
 				Size:   sig.Size,
 			})
-		}
-
-		if err = i.fillNested(f, chain, offset+part.Offset, &(*out)[idx].Parts, outSignatures, res.Parts, options); err != nil {
-			return fmt.Errorf("error probing nested: %w", err)
 		}
 	}
 

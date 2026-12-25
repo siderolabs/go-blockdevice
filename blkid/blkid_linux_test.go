@@ -1330,6 +1330,64 @@ start=2048, type=AA31E02A-400F-11DB-9590-000C2911D1B8, name="VMFS"
 	}, info.SignatureRanges[2:])
 }
 
+// TestProbePathPartitionTableInPartition covers a disk image written to a partition: the inner partition
+// table is identified, but only the partitions of the outer one are reported.
+func TestProbePathPartitionTableInPartition(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	createImage := func(name string, size int64, script string) string {
+		path := filepath.Join(tmpDir, name)
+
+		f, err := os.Create(path)
+		require.NoError(t, err)
+
+		require.NoError(t, f.Truncate(size))
+		require.NoError(t, f.Close())
+
+		cmd := exec.CommandContext(t.Context(), "sfdisk", path)
+		cmd.Stdin = strings.NewReader(script)
+		cmd.Stdout = t.Output()
+		cmd.Stderr = t.Output()
+
+		require.NoError(t, cmd.Run())
+
+		return path
+	}
+
+	outer := createImage("outer.raw", 64*MiB, "label: gpt\nstart=2048, size=65536, name=\"IMAGE\"\n")
+	inner := createImage("inner.raw", 32*MiB, "label: gpt\nstart=2048, name=\"INNER\"\n")
+
+	innerData, err := os.ReadFile(inner)
+	require.NoError(t, err)
+
+	f, err := os.OpenFile(outer, os.O_WRONLY, 0)
+	require.NoError(t, err)
+
+	_, err = f.WriteAt(innerData, 1*MiB)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	info, err := blkid.ProbePath(outer, blkid.WithProbeLogger(zaptest.NewLogger(t)))
+	require.NoError(t, err)
+
+	assert.Equal(t, "gpt", info.Name)
+	require.Len(t, info.Parts, 1)
+
+	require.NotNil(t, info.Parts[0].PartitionLabel)
+	assert.Equal(t, "IMAGE", *info.Parts[0].PartitionLabel)
+	assert.EqualValues(t, 1*MiB, info.Parts[0].PartitionOffset)
+	assert.EqualValues(t, 32*MiB, info.Parts[0].PartitionSize)
+	assert.Equal(t, "gpt", info.Parts[0].Name)
+
+	// both the outer and the inner partition tables are covered by the signatures
+	assert.Equal(t, []blkid.SignatureRange{
+		{Offset: 0, Size: 1024},
+		{Offset: 64*MiB - 512, Size: 512},
+		{Offset: 1 * MiB, Size: 1024},
+		{Offset: 33*MiB - 512, Size: 512},
+	}, info.SignatureRanges)
+}
+
 func TestProbePathNested(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("test requires root privileges")

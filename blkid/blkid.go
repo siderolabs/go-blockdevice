@@ -54,7 +54,7 @@ type Info struct { //nolint:govet
 	// ProbeResult is the result of probing the device.
 	ProbeResult
 
-	// Parts is the result of probing the nested filesystem/partitions.
+	// Parts is the result of probing the partitions of the device.
 	Parts []NestedProbeResult
 }
 
@@ -87,8 +87,6 @@ type NestedResult struct {
 type NestedProbeResult struct { //nolint:govet
 	NestedResult
 	ProbeResult
-
-	Parts []NestedProbeResult
 }
 
 // SignatureRange is a range of bytes for signature detection.
