@@ -16,5 +16,10 @@ var ErrDeviceUnavailable = availability.ErrDeviceUnavailable
 // CheckAvailability inspects an existing block path (including aliases) before opening it.
 // It stats the target node but does not open or read media from the target.
 func CheckAvailability(path string) error {
-	return availability.CheckPath(path)
+	return availability.CheckPath(path, false)
+}
+
+// CheckReadAvailability is for read-only probes. A failed mirror leg can still receive writes.
+func CheckReadAvailability(path string) error {
+	return availability.CheckPath(path, true)
 }

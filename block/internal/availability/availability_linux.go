@@ -35,9 +35,14 @@ type mapStatus interface {
 }
 
 // A provider without the optional queries gets the conservative checks.
-type mapDependencies interface {
-	Dependencies(devicemapper.DeviceID) ([]uint64, error)
-}
+type (
+	mapTable interface {
+		Table(devicemapper.DeviceID) ([]devicemapper.Target, error)
+	}
+	mapDependencies interface {
+		Dependencies(devicemapper.DeviceID) ([]uint64, error)
+	}
+)
 
 // Checker inspects sysfs topology and live map status without opening the target.
 // A checker does not cache results; callers should recheck before each risky operation.
@@ -54,7 +59,8 @@ func NewChecker(sysRoot string, status mapStatus) *Checker {
 
 // CheckPath inspects an existing block path (including aliases) before opening it.
 // It stats the target node but does not open or read media from the target.
-func CheckPath(path string) error {
+// readOnly is for read-only probes: a failed mirror leg can still receive writes.
+func CheckPath(path string, readOnly bool) error {
 	var st unix.Stat_t
 	if err := unix.Stat(path, &st); err != nil {
 		return err
@@ -64,12 +70,15 @@ func CheckPath(path string) error {
 		return fmt.Errorf("%s is not a block device", path)
 	}
 
-	return NewChecker("/sys", linuxMapStatus{}).CheckDevice(st.Rdev)
+	return NewChecker("/sys", linuxMapStatus{}).checkDevice(st.Rdev, readOnly)
 }
 
 type linuxMapStatus struct{}
 
-var _ mapDependencies = linuxMapStatus{}
+var (
+	_ mapTable        = linuxMapStatus{}
+	_ mapDependencies = linuxMapStatus{}
+)
 
 func (linuxMapStatus) TargetTypes(id devicemapper.DeviceID) (devicemapper.Status, error) {
 	control, err := devicemapper.NewControl()
@@ -101,13 +110,33 @@ func (linuxMapStatus) Status(id devicemapper.DeviceID) (devicemapper.Status, err
 	return control.Status(id)
 }
 
+func (linuxMapStatus) Table(id devicemapper.DeviceID) ([]devicemapper.Target, error) {
+	control, err := devicemapper.NewControl()
+	if err != nil {
+		return nil, fmt.Errorf("open device-mapper control: %w", err)
+	}
+	defer control.Close() //nolint:errcheck
+
+	return control.Table(id)
+}
+
 // CheckDevice inspects the current sysfs topology of a device number.
 // The result is a snapshot, not an I/O reservation or an identity lease.
 func (c *Checker) CheckDevice(dev uint64) error {
+	return c.checkDevice(dev, false)
+}
+
+// CheckDeviceForRead checks a device number for a read-only probe.
+func (c *Checker) CheckDeviceForRead(dev uint64) error {
+	return c.checkDevice(dev, true)
+}
+
+func (c *Checker) checkDevice(dev uint64, readOnly bool) error {
 	return c.check(dev, &traversal{
 		visiting:  make(map[uint64]bool),
 		seen:      make(map[uint64]bool),
 		completed: make(map[traversalKey]error),
+		readOnly:  readOnly,
 	}, false)
 }
 
@@ -125,6 +154,7 @@ type traversal struct {
 	visiting  map[uint64]bool
 	seen      map[uint64]bool
 	completed map[traversalKey]error
+	readOnly  bool
 }
 
 // drbdOnly traverses a deliberately out-of-service device without judging
@@ -260,7 +290,7 @@ func (c *Checker) checkMapSlaves(path string, id devicemapper.DeviceID, types []
 	// The status of some targets waits for metadata I/O (e.g. "thin"), so only query it for
 	// the targets which need it to tell the usable slaves.
 	if !slices.ContainsFunc(types, func(target devicemapper.Target) bool {
-		return target.Type == "multipath"
+		return target.Type == "multipath" || target.Type == "raid" || target.Type == "mirror" && walk.readOnly
 	}) {
 		return c.checkSlaves(path, slaves, walk, false)
 	}
@@ -274,6 +304,10 @@ func (c *Checker) checkMapSlaves(path string, id devicemapper.DeviceID, types []
 		if target.Type == "multipath" {
 			return c.checkMultipath(path, status.Targets, slaves, walk)
 		}
+	}
+
+	if handled, err := c.checkRaidMap(path, id, status.Targets, slaves, walk); handled || err != nil {
+		return err
 	}
 
 	return c.checkSlaves(path, slaves, walk, false)

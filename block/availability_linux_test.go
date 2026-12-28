@@ -18,6 +18,8 @@ func TestCheckAvailabilityPathValidation(t *testing.T) {
 	regular := filepath.Join(t.TempDir(), "regular")
 	require.NoError(t, os.WriteFile(regular, nil, 0o644))
 
-	require.ErrorIs(t, block.CheckAvailability(regular+"-missing"), os.ErrNotExist)
-	require.ErrorContains(t, block.CheckAvailability(regular), "not a block device")
+	for _, check := range []func(string) error{block.CheckAvailability, block.CheckReadAvailability} {
+		require.ErrorIs(t, check(regular+"-missing"), os.ErrNotExist)
+		require.ErrorContains(t, check(regular), "not a block device")
+	}
 }
