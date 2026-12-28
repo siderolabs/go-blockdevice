@@ -407,6 +407,35 @@ func TestParseTargets(t *testing.T) {
 	}
 }
 
+func TestParseTargetsSizedInfoReply(t *testing.T) {
+	t.Parallel()
+
+	// An ioctl uses an oversized request buffer, but returns only data_size bytes.
+	// INFO can contain empty target params (linear) and counted status (multipath).
+	want := []dmioctl.Target{
+		{Type: "linear", Params: "", Length: 8},
+		{Type: "multipath", Params: "2 1 4 0 1 1 E 0 1 0 8:16 A 0", SectorStart: 8, Length: 16},
+	}
+
+	reply := tableStatusReply(t, want)
+	payload, err := (dmioctl.Payload{MinSize: 16 * 1024}).Build()
+	require.NoError(t, err)
+	copy(payload, reply)
+
+	got, err := dmioctl.ParseTargets(payload)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+
+	// Identical target geometry can carry table parameters instead of INFO.
+	table, err := dmioctl.ParseTargets(tableStatusReply(t, []dmioctl.Target{
+		{Type: "linear", Params: "8:16 0", Length: 8},
+	}))
+	require.NoError(t, err)
+	require.Len(t, table, 1)
+	assert.Equal(t, "8:16 0", table[0].Params)
+	assert.Empty(t, got[0].Params)
+}
+
 // TestParseTargetsNoTable checks the reply the kernel gives for a device with no table: data_size
 // is left at the offset of the 'data' field of 'struct dm_ioctl', which is before data_start.
 func TestParseTargetsNoTable(t *testing.T) {
@@ -537,4 +566,50 @@ func TestHeaderLayout(t *testing.T) {
 	assert.EqualValues(t, 10, binary.NativeEndian.Uint64(header[40:48]))
 	assert.Equal(t, 128, len(header.Get_name()))
 	assert.Equal(t, 129, len(header.Get_uuid()))
+}
+
+func TestParseDeps(t *testing.T) {
+	t.Parallel()
+
+	reply := func(count uint32, flags uint32, devs ...uint64) []byte {
+		payload := make([]byte, dmioctl.HEADER_SIZE+8+8*len(devs))
+
+		header := dmioctl.Header(payload)
+		header.Put_data_start(dmioctl.HEADER_SIZE)
+		header.Put_data_size(uint32(len(payload)))
+		header.Put_flags(flags)
+
+		binary.NativeEndian.PutUint32(payload[dmioctl.HEADER_SIZE:], count)
+
+		for i, dev := range devs {
+			binary.NativeEndian.PutUint64(payload[dmioctl.HEADER_SIZE+8+8*i:], dev)
+		}
+
+		return payload
+	}
+
+	deps, err := dmioctl.ParseDeps(reply(2, dmioctl.ActivePresentFlag, 0x810, 0xfd01))
+	require.NoError(t, err)
+	assert.Equal(t, []uint64{0x810, 0xfd01}, deps)
+
+	deps, err = dmioctl.ParseDeps(reply(2, 0, 0x810, 0xfd01))
+	require.NoError(t, err)
+	assert.Empty(t, deps, "no live table")
+
+	_, err = dmioctl.ParseDeps(reply(3, dmioctl.ActivePresentFlag, 0x810, 0xfd01))
+	require.Error(t, err)
+
+	_, err = dmioctl.ParseDeps(reply(0, dmioctl.ActivePresentFlag)[:dmioctl.HEADER_SIZE])
+	require.Error(t, err)
+}
+
+func TestParseTargetTypes(t *testing.T) {
+	t.Parallel()
+
+	payload, err := dmioctl.Payload{Targets: []dmioctl.Target{{Type: "crypt", Params: "secret", SectorStart: 1, Length: 2}}}.Build()
+	require.NoError(t, err)
+
+	targets, err := dmioctl.ParseTargetTypes(payload)
+	require.NoError(t, err)
+	assert.Equal(t, []dmioctl.Target{{Type: "crypt", SectorStart: 1, Length: 2}}, targets)
 }

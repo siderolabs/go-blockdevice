@@ -6,6 +6,7 @@ package dmioctl
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"strings"
 )
@@ -193,6 +194,16 @@ func ParseNameList(payload []byte) ([]NameListEntry, error) {
 // table being loaded, 'next' in a reply is the offset of the next record from the start of the
 // data area rather than from the start of the current record.
 func ParseTargets(payload []byte) ([]Target, error) {
+	return parseTargets(payload, true)
+}
+
+// ParseTargetTypes is ParseTargets without the parameters: they are never copied out of the payload,
+// so clearing it leaves no trace of the secrets they may carry.
+func ParseTargetTypes(payload []byte) ([]Target, error) {
+	return parseTargets(payload, false)
+}
+
+func parseTargets(payload []byte, withParams bool) ([]Target, error) {
 	if len(payload) < HEADER_SIZE {
 		return nil, fmt.Errorf("payload is too short: %d bytes", len(payload))
 	}
@@ -234,12 +245,17 @@ func ParseTargets(payload []byte) ([]Target, error) {
 			return nil, fmt.Errorf("unterminated parameters of target %d at offset %d", i, offset)
 		}
 
-		result = append(result, Target{
+		target := Target{
 			Type:        CString(spec.Get_target_type()),
-			Params:      string(params),
 			SectorStart: spec.Get_sector_start(),
 			Length:      spec.Get_length(),
-		})
+		}
+
+		if withParams {
+			target.Params = string(params)
+		}
+
+		result = append(result, target)
 
 		if i == count-1 {
 			break
@@ -252,6 +268,45 @@ func ParseTargets(payload []byte) ([]Target, error) {
 		}
 
 		offset = next
+	}
+
+	return result, nil
+}
+
+// ParseDeps parses the reply to TableDepsRequest: 'struct dm_target_deps', which is the count of
+// devices, padding, and the device numbers as the kernel packs them (see DecodeDev).
+func ParseDeps(payload []byte) ([]uint64, error) {
+	const depsHeaderSize, devSize = 8, 8
+
+	if len(payload) < HEADER_SIZE {
+		return nil, fmt.Errorf("payload is too short: %d bytes", len(payload))
+	}
+
+	header := Header(payload)
+
+	if header.Get_flags()&ActivePresentFlag == 0 {
+		// no live table, so there is no data area
+		return nil, nil
+	}
+
+	dataStart, dataSize := int(header.Get_data_start()), int(header.Get_data_size())
+
+	if dataStart < HEADER_SIZE || dataSize > len(payload) || dataStart+depsHeaderSize > dataSize {
+		return nil, fmt.Errorf("invalid reply bounds: data_start %d, data_size %d, payload %d bytes", dataStart, dataSize, len(payload))
+	}
+
+	data := payload[dataStart:dataSize]
+	count := int(binary.NativeEndian.Uint32(data))
+	data = data[depsHeaderSize:]
+
+	if count > len(data)/devSize {
+		return nil, fmt.Errorf("dependency count %d doesn't fit into a reply of %d bytes", count, len(data))
+	}
+
+	result := make([]uint64, 0, count)
+
+	for i := range count {
+		result = append(result, binary.NativeEndian.Uint64(data[i*devSize:]))
 	}
 
 	return result, nil

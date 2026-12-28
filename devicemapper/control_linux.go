@@ -18,11 +18,8 @@ import (
 // ControlPath is the path of the device-mapper control device.
 const ControlPath = "/dev/mapper/control"
 
-// Buffer sizes for the commands which have the kernel write a reply back into the payload.
-const (
-	listBufferSize    = 16 * 1024
-	maxListBufferSize = 4 * 1024 * 1024
-)
+// Initial buffer size for commands which have the kernel write a reply.
+const listBufferSize = 16 * 1024
 
 // Control is an open handle for the device-mapper control device.
 type Control struct {
@@ -156,61 +153,117 @@ func (c *Control) ListDevices() ([]DeviceInfo, error) {
 // returned are Go strings, though, which can't be wiped: they stay in memory until they are garbage
 // collected. The caller should not log or keep the parameters of such targets.
 func (c *Control) Table(id DeviceID) ([]Target, error) {
-	for size := listBufferSize; size <= maxListBufferSize; size *= 2 {
-		targets, retry, err := c.tableWithBuffer(id, size)
+	status, err := c.readTargets(id, dmioctl.StatusTableFlag|dmioctl.SecureDataFlag, "table", dmioctl.ParseTargets)
+
+	return status.Targets, err
+}
+
+// Status returns live target status (as in 'dmsetup status'), not the table parameters.
+// A device without a live table yields no targets. This reads metadata via the control
+// device and does not open the mapped block device. NoFlush avoids flushing
+// target changes; the ioctl may still block on kernel locks, and on I/O to the backing
+// devices for some targets, e.g. "thin".
+func (c *Control) Status(id DeviceID) (Status, error) {
+	return c.readTargets(id, dmioctl.NoFlushFlag, "status", dmioctl.ParseTargets)
+}
+
+// TargetTypes returns the live targets and device flags like Status, but with no target parameters.
+//
+// It is built from the table, which the targets format from memory: unlike Status, it does not
+// wait for I/O to the backing devices.
+func (c *Control) TargetTypes(id DeviceID) (Status, error) {
+	return c.readTargets(id, dmioctl.StatusTableFlag|dmioctl.SecureDataFlag, "target types", dmioctl.ParseTargetTypes)
+}
+
+// Dependencies returns the device numbers of the devices the live table of a device-mapper device uses.
+func (c *Control) Dependencies(id DeviceID) ([]uint64, error) {
+	var devs []uint64
+
+	err := c.query(id, dmioctl.TableDepsRequest, 0, "dependencies", func(payload []byte) error {
+		deps, err := dmioctl.ParseDeps(payload)
 		if err != nil {
-			return nil, fmt.Errorf("failed to read the table of device-mapper device %s: %w", id, err)
+			return err
+		}
+
+		devs = make([]uint64, 0, len(deps))
+
+		for _, dep := range deps {
+			devs = append(devs, unix.Mkdev(dmioctl.DecodeDev(dep)))
+		}
+
+		return nil
+	})
+
+	return devs, err
+}
+
+func (c *Control) readTargets(id DeviceID, flags uint32, description string, parse func([]byte) ([]dmioctl.Target, error)) (Status, error) {
+	var status Status
+
+	err := c.query(id, dmioctl.TableStatusRequest, flags, description, func(payload []byte) error {
+		parsed, err := parse(payload)
+		if err != nil {
+			return err
+		}
+
+		status = Status{Flags: dmioctl.Header(payload).Get_flags(), Targets: make([]Target, 0, len(parsed))}
+
+		for _, target := range parsed {
+			status.Targets = append(status.Targets, Target{
+				Type:        target.Type,
+				Params:      target.Params,
+				SectorStart: target.SectorStart,
+				Length:      target.Length,
+			})
+		}
+
+		return nil
+	})
+
+	return status, err
+}
+
+// query runs a command which has the kernel write a reply, growing the buffer until the reply fits.
+func (c *Control) query(id DeviceID, request uintptr, flags uint32, description string, parse func([]byte) error) error {
+	for size := listBufferSize; size <= maxListBufferSize; size *= 2 {
+		retry, err := c.queryWithBuffer(id, request, size, flags, parse)
+		if err != nil {
+			return fmt.Errorf("failed to read the %s of device-mapper device %s: %w", description, id, err)
 		}
 
 		if !retry {
-			return targets, nil
+			return nil
 		}
 	}
 
-	return nil, fmt.Errorf("failed to read the table of device-mapper device %s: the reply exceeds %d bytes", id, maxListBufferSize)
+	return fmt.Errorf("failed to read the %s of device-mapper device %s: the reply exceeds %d bytes", description, id, maxListBufferSize)
 }
 
-func (c *Control) tableWithBuffer(id DeviceID, size int) (targets []Target, retry bool, err error) {
+func (c *Control) queryWithBuffer(id DeviceID, request uintptr, size int, flags uint32, parse func([]byte) error) (bool, error) {
 	lookup := id.lookup()
 
 	payload, err := dmioctl.Payload{
 		Name:    lookup.Name,
 		UUID:    lookup.UUID,
-		Flags:   dmioctl.StatusTableFlag | dmioctl.SecureDataFlag,
+		Flags:   flags,
 		MinSize: size,
 	}.Build()
 	if err != nil {
-		return nil, false, err
+		return false, err
 	}
 
 	defer clear(payload)
 
-	if err = c.ioctl(dmioctl.TableStatusRequest, payload); err != nil {
-		return nil, false, err
+	if err = c.ioctl(request, payload); err != nil {
+		return false, err
 	}
 
 	if dmioctl.Header(payload).Get_flags()&dmioctl.BufferFullFlag != 0 {
 		// the reply didn't fit, so try again with a bigger buffer
-		return nil, true, nil
+		return true, nil
 	}
 
-	parsed, err := dmioctl.ParseTargets(payload)
-	if err != nil {
-		return nil, false, err
-	}
-
-	targets = make([]Target, 0, len(parsed))
-
-	for _, target := range parsed {
-		targets = append(targets, Target{
-			Type:        target.Type,
-			Params:      target.Params,
-			SectorStart: target.SectorStart,
-			Length:      target.Length,
-		})
-	}
-
-	return targets, false, nil
+	return false, parse(payload)
 }
 
 // loadAndResume loads a table as the inactive table of the device and then resumes the device,
