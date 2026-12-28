@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -30,6 +31,7 @@ var errTopologyLimit = errors.New("device topology cycle or limit")
 type mapStatus interface {
 	// TargetTypes must not wait for the backing devices, as it is called before they are checked.
 	TargetTypes(devicemapper.DeviceID) (devicemapper.Status, error)
+	Status(devicemapper.DeviceID) (devicemapper.Status, error)
 }
 
 // A provider without the optional queries gets the conservative checks.
@@ -89,14 +91,24 @@ func (linuxMapStatus) Dependencies(id devicemapper.DeviceID) ([]uint64, error) {
 	return control.Dependencies(id)
 }
 
+func (linuxMapStatus) Status(id devicemapper.DeviceID) (devicemapper.Status, error) {
+	control, err := devicemapper.NewControl()
+	if err != nil {
+		return devicemapper.Status{}, fmt.Errorf("open device-mapper control: %w", err)
+	}
+	defer control.Close() //nolint:errcheck
+
+	return control.Status(id)
+}
+
 // CheckDevice inspects the current sysfs topology of a device number.
 // The result is a snapshot, not an I/O reservation or an identity lease.
 func (c *Checker) CheckDevice(dev uint64) error {
 	return c.check(dev, &traversal{
 		visiting:  make(map[uint64]bool),
 		seen:      make(map[uint64]bool),
-		completed: make(map[uint64]error),
-	})
+		completed: make(map[traversalKey]error),
+	}, false)
 }
 
 const (
@@ -104,13 +116,20 @@ const (
 	maxNodes = 1024
 )
 
+type traversalKey struct {
+	dev      uint64
+	drbdOnly bool
+}
+
 type traversal struct {
 	visiting  map[uint64]bool
 	seen      map[uint64]bool
-	completed map[uint64]error
+	completed map[traversalKey]error
 }
 
-func (c *Checker) check(dev uint64, walk *traversal) error {
+// drbdOnly traverses a deliberately out-of-service device without judging
+// its health: DRBD is still prohibited even below that device.
+func (c *Checker) check(dev uint64, walk *traversal, drbdOnly bool) error {
 	if unix.Major(dev) == DRBDMajor {
 		return fmt.Errorf("DRBD device %s: %w", formatDev(dev), ErrDeviceUnavailable)
 	}
@@ -119,7 +138,8 @@ func (c *Checker) check(dev uint64, walk *traversal) error {
 		return fmt.Errorf("%w at %s", errTopologyLimit, formatDev(dev))
 	}
 
-	if result, ok := walk.completed[dev]; ok {
+	key := traversalKey{dev: dev, drbdOnly: drbdOnly}
+	if result, ok := walk.completed[key]; ok {
 		return result
 	}
 
@@ -132,16 +152,16 @@ func (c *Checker) check(dev uint64, walk *traversal) error {
 	walk.visiting[dev] = true
 	defer delete(walk.visiting, dev)
 
-	result := c.checkNode(dev, walk)
+	result := c.checkNode(dev, walk, drbdOnly)
 	// Cycle and depth errors depend on the current ancestry, not only the device.
 	if !errors.Is(result, errTopologyLimit) {
-		walk.completed[dev] = result
+		walk.completed[key] = result
 	}
 
 	return result
 }
 
-func (c *Checker) checkNode(dev uint64, walk *traversal) error {
+func (c *Checker) checkNode(dev uint64, walk *traversal, drbdOnly bool) error {
 	path := c.devPath(dev)
 
 	resolvedPath, err := filepath.EvalSymlinks(path)
@@ -169,12 +189,16 @@ func (c *Checker) checkNode(dev uint64, walk *traversal) error {
 			return fmt.Errorf("partition parent of %s: %w", path, parentErr)
 		}
 
-		return c.check(parent, walk)
+		return c.check(parent, walk, drbdOnly)
 	}
 
 	slaves, err := os.ReadDir(filepath.Join(resolvedPath, "slaves"))
 	if err != nil {
 		return err
+	}
+
+	if drbdOnly {
+		return c.checkSlaves(resolvedPath, slaves, walk, true)
 	}
 
 	handled, mapErr := c.checkMap(resolvedPath, slaves, walk)
@@ -186,7 +210,7 @@ func (c *Checker) checkNode(dev uint64, walk *traversal) error {
 		return err
 	}
 
-	return c.checkSlaves(resolvedPath, slaves, walk)
+	return c.checkSlaves(resolvedPath, slaves, walk, false)
 }
 
 // checkMap checks a device-mapper device along with its slaves, and reports whether the device is one.
@@ -229,7 +253,30 @@ func (c *Checker) checkMap(path string, slaves []os.DirEntry, walk *traversal) (
 		return true, nil
 	}
 
-	return true, c.checkSlaves(path, slaves, walk)
+	return true, c.checkMapSlaves(path, id, types.Targets, slaves, walk)
+}
+
+func (c *Checker) checkMapSlaves(path string, id devicemapper.DeviceID, types []devicemapper.Target, slaves []os.DirEntry, walk *traversal) error {
+	// The status of some targets waits for metadata I/O (e.g. "thin"), so only query it for
+	// the targets which need it to tell the usable slaves.
+	if !slices.ContainsFunc(types, func(target devicemapper.Target) bool {
+		return target.Type == "multipath"
+	}) {
+		return c.checkSlaves(path, slaves, walk, false)
+	}
+
+	status, err := queryMap(path, id, c.status.Status)
+	if err != nil {
+		return err
+	}
+
+	for _, target := range status.Targets {
+		if target.Type == "multipath" {
+			return c.checkMultipath(path, status.Targets, slaves, walk)
+		}
+	}
+
+	return c.checkSlaves(path, slaves, walk, false)
 }
 
 func queryMap(path string, id devicemapper.DeviceID, query func(devicemapper.DeviceID) (devicemapper.Status, error)) (devicemapper.Status, error) {
@@ -298,15 +345,16 @@ func (c *Checker) liveSlaves(path string, id devicemapper.DeviceID, slaves []os.
 	return append(live, dangling...), nil
 }
 
-func (c *Checker) checkSlaves(path string, slaves []os.DirEntry, walk *traversal) error {
+func (c *Checker) checkSlaves(path string, slaves []os.DirEntry, walk *traversal, drbdOnly bool) error {
 	for _, slave := range slaves {
 		child, gone, err := readSlave(path, slave.Name())
 		if err == nil {
-			err = c.check(child, walk)
+			err = c.check(child, walk, drbdOnly)
 			gone = c.pathDeleted(child, err)
 		}
 
 		switch {
+		case gone && drbdOnly:
 		case gone:
 			// Not os.ErrNotExist: the checked device itself still exists.
 			return fmt.Errorf("dependency %s of %s is removed: %w", slave.Name(), path, ErrDeviceUnavailable)
