@@ -228,7 +228,7 @@ func (c *Checker) checkNode(dev uint64, walk *traversal, drbdOnly bool) error {
 	}
 
 	if drbdOnly {
-		return c.checkSlaves(resolvedPath, slaves, walk, true)
+		return c.checkSlaves(resolvedPath, slaves, walk, true, false)
 	}
 
 	handled, mapErr := c.checkMap(resolvedPath, slaves, walk)
@@ -240,7 +240,12 @@ func (c *Checker) checkNode(dev uint64, walk *traversal, drbdOnly bool) error {
 		return err
 	}
 
-	return c.checkSlaves(resolvedPath, slaves, walk, false)
+	md, mdErr := checkMDState(resolvedPath, walk.readOnly)
+	if mdErr != nil {
+		return mdErr
+	}
+
+	return c.checkSlaves(resolvedPath, slaves, walk, false, md)
 }
 
 // checkMap checks a device-mapper device along with its slaves, and reports whether the device is one.
@@ -292,7 +297,7 @@ func (c *Checker) checkMapSlaves(path string, id devicemapper.DeviceID, types []
 	if !slices.ContainsFunc(types, func(target devicemapper.Target) bool {
 		return target.Type == "multipath" || target.Type == "raid" || target.Type == "mirror" && walk.readOnly
 	}) {
-		return c.checkSlaves(path, slaves, walk, false)
+		return c.checkSlaves(path, slaves, walk, false, false)
 	}
 
 	status, err := queryMap(path, id, c.status.Status)
@@ -310,7 +315,7 @@ func (c *Checker) checkMapSlaves(path string, id devicemapper.DeviceID, types []
 		return err
 	}
 
-	return c.checkSlaves(path, slaves, walk, false)
+	return c.checkSlaves(path, slaves, walk, false, false)
 }
 
 func queryMap(path string, id devicemapper.DeviceID, query func(devicemapper.DeviceID) (devicemapper.Status, error)) (devicemapper.Status, error) {
@@ -379,22 +384,42 @@ func (c *Checker) liveSlaves(path string, id devicemapper.DeviceID, slaves []os.
 	return append(live, dangling...), nil
 }
 
-func (c *Checker) checkSlaves(path string, slaves []os.DirEntry, walk *traversal, drbdOnly bool) error {
+func (c *Checker) checkSlaves(path string, slaves []os.DirEntry, walk *traversal, drbdOnly, md bool) error {
+	members := make([]mdMember, 0, len(slaves))
+
 	for _, slave := range slaves {
+		var member mdMember
+
+		if md {
+			var err error
+
+			if member, err = readMDMember(path, slave.Name(), walk.readOnly); err != nil {
+				return err
+			}
+
+			members = append(members, member)
+		}
+
+		optional := drbdOnly || member.out
+
 		child, gone, err := readSlave(path, slave.Name())
 		if err == nil {
-			err = c.check(child, walk, drbdOnly)
+			err = c.check(child, walk, optional)
 			gone = c.pathDeleted(child, err)
 		}
 
 		switch {
-		case gone && drbdOnly:
+		case gone && optional:
 		case gone:
 			// Not os.ErrNotExist: the checked device itself still exists.
 			return fmt.Errorf("dependency %s of %s is removed: %w", slave.Name(), path, ErrDeviceUnavailable)
 		case err != nil:
 			return err
 		}
+	}
+
+	if md {
+		return checkMDRedundancy(path, members)
 	}
 
 	return nil

@@ -19,7 +19,11 @@ func CheckAvailability(path string) error {
 	return availability.CheckPath(path, false)
 }
 
-// CheckReadAvailability is for read-only probes. A failed mirror leg can still receive writes.
+// CheckReadAvailability is CheckAvailability for callers which only read from the device.
+//
+// It accepts devices which serve reads, but on which a write can block: a device-mapper mirror
+// with a failed leg, an MD RAID1/10 array with a pending superblock update ("write-pending"),
+// and an MD array with a "blocked" member. Use CheckAvailability if the device can be written to.
 func CheckReadAvailability(path string) error {
 	return availability.CheckPath(path, true)
 }
